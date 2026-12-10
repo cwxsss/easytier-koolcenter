@@ -6,8 +6,8 @@
 # =======================================================
 
 MODULE="easytier"
-PLUGIN_VERSION="1.2.1"
-CORE_VERSION="2.6.4"
+PLUGIN_VERSION="1.2.2"
+CORE_VERSION="2.7.1"
 VERSION="$PLUGIN_VERSION"
 KS_DIR="/koolshare"
 
