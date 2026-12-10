@@ -45,8 +45,15 @@ done
 
 # 1. 快速状态检测 (无耗时无日志，专供前端高频轮询)
 check_status() {
+    local PID=""
     if [ -f "$PID_FILE" ] && kill -0 $(cat "$PID_FILE" 2>/dev/null) 2>/dev/null; then
-        local PID=$(cat "$PID_FILE" 2>/dev/null)
+        PID=$(cat "$PID_FILE" 2>/dev/null)
+    elif command -v pidof >/dev/null 2>&1; then
+        PID=$(pidof easytier-core 2>/dev/null | awk '{print $1}')
+        [ -n "$PID" ] && echo "$PID" > "$PID_FILE"
+    fi
+
+    if [ -n "$PID" ]; then
         http_response "运行中 (PID: $PID)"
     else
         http_response "停止"
@@ -105,14 +112,19 @@ generate_config() {
     local ROUTE_MODE="${easytier_route_mode:-all}"
     [ -z "$easytier_route_mode" ] && [ "$easytier_accept_routes" = "0" ] && ROUTE_MODE="none"
     
-    # 自动获取路由器局域网网段 (例如 192.168.50.0/24)
-    if [ -z "$PROXY_NET" ]; then
-        local LAN_IP=$(nvram get lan_ipaddr)
-        if [ -n "$LAN_IP" ]; then
-            local SUBNET=$(echo "$LAN_IP" | awk -F. '{printf "%d.%d.%d.0/24", $1, $2, $3}')
-            PROXY_NET="$SUBNET"
-        fi
-    fi
+    # 自动获取路由器局域网网段 (例如 192.168.50.0/24)；填 none/off/0 则关闭子网代理
+    case "$PROXY_NET" in
+        none|NONE|off|OFF|0)
+            PROXY_NET=""
+            ;;
+        "")
+            local LAN_IP=$(nvram get lan_ipaddr)
+            if [ -n "$LAN_IP" ]; then
+                local SUBNET=$(echo "$LAN_IP" | awk -F. '{printf "%d.%d.%d.0/24", $1, $2, $3}')
+                PROXY_NET="$SUBNET"
+            fi
+            ;;
+    esac
 
     echo_date "正在生成 EasyTier 配置文件 (简易模式)..." >> $LOG_FILE
     cat > "$CONFIG_FILE" <<-EOF
@@ -156,7 +168,7 @@ EOF
 routes = [
 EOF
         if [ -n "$WL_RAW" ]; then
-            echo "$WL_RAW" | tr ',;' '\n' | while read -r r_line || [ -n "$r_line" ]; do
+            echo "$WL_RAW" | tr -d '\r' | tr ',;' '\n' | while read -r r_line || [ -n "$r_line" ]; do
                 r_line=$(echo "$r_line" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
                 [ -z "$r_line" ] && continue
                 echo "$r_line" | grep -q '^#' && continue
@@ -192,7 +204,7 @@ EOF
     fi
 
     if [ -n "$PEERS_RAW" ]; then
-        echo "$PEERS_RAW" | while read -r line || [ -n "$line" ]; do
+        echo "$PEERS_RAW" | tr -d '\r' | while read -r line || [ -n "$line" ]; do
             # 过滤注释与空白行
             line=$(echo "$line" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
             [ -z "$line" ] && continue
@@ -234,8 +246,9 @@ EOF
 
 # 4. 防火墙与 NAT 转发规则设置
 setup_firewall() {
+    local QUIET="${1:-0}"
     local PORT="${easytier_port:-11010}"
-    echo_date "🛡️ 正在配置防火墙规则..." >> $LOG_FILE
+    [ "$QUIET" != "1" ] && echo_date "🛡️ 正在配置防火墙规则..." >> $LOG_FILE
     
     # 开启 Linux 内核 IP 转发并放宽反向路径过滤 (确保跨网段数据包正常转发)
     echo 1 > /proc/sys/net/ipv4/ip_forward 2>/dev/null
@@ -263,7 +276,7 @@ setup_firewall() {
         iptables -C INPUT -p udp --dport "$PORT" -j ACCEPT 2>/dev/null || iptables -I INPUT -p udp --dport "$PORT" -j ACCEPT 2>/dev/null
     fi
 
-    echo_date "✅ 防火墙与 NAT 转发规则配置完成" >> $LOG_FILE
+    [ "$QUIET" != "1" ] && echo_date "✅ 防火墙与 NAT 转发规则配置完成" >> $LOG_FILE
 }
 
 # 5. 策略路由与子网黑名单保护 (隔离上级光猫网段与黑名单网段，避免劫持 WAN 网关)
@@ -278,24 +291,35 @@ get_wan_subnet() {
 get_wan_if() {
     local ifname=$(nvram get wan0_ifname 2>/dev/null)
     [ -z "$ifname" ] && ifname=$(nvram get wan_ifname 2>/dev/null)
-    [ -z "$ifname" ] && ifname=$(ip route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev") print $(i+1)}')
+    [ -z "$ifname" ] && ifname=$(ip route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev") print $(i+1)}' | head -n 1)
     echo "$ifname"
 }
 
+del_tun_route() {
+    local cidr="$1"
+    [ -z "$cidr" ] && return
+    local dev
+    for dev in $(ls /sys/class/net 2>/dev/null | grep '^tun'); do
+        ip route del "$cidr" dev "$dev" 2>/dev/null
+    done
+}
+
 apply_route_blacklist() {
+    local QUIET="${1:-0}"
     local ROUTE_MODE="${easytier_route_mode:-all}"
     local WAN_SUBNET=$(get_wan_subnet)
     local WAN_IF=$(get_wan_if)
 
     # 1. 始终硬核锁死物理 WAN 口网段，确保默认网关和光猫绝不被 tun 劫持
     if [ -n "$WAN_SUBNET" ] && [ -n "$WAN_IF" ]; then
+        ip route flush table 188 2>/dev/null
         ip route replace "$WAN_SUBNET" dev "$WAN_IF" table 188 2>/dev/null
         while ip rule list | grep -q "100:"; do
             ip rule del pref 100 2>/dev/null || break
         done
         ip rule add to "$WAN_SUBNET" table 188 pref 100 2>/dev/null
-        ip route del "$WAN_SUBNET" dev tun0 2>/dev/null
-        echo_date "🛡️ [策略路由] 已硬核锁定物理 WAN 网段 ($WAN_SUBNET -> $WAN_IF)，免疫任何路由劫持" >> $LOG_FILE
+        del_tun_route "$WAN_SUBNET"
+        [ "$QUIET" != "1" ] && echo_date "🛡️ [策略路由] 已硬核锁定物理 WAN 网段 ($WAN_SUBNET -> $WAN_IF)，免疫任何路由劫持" >> $LOG_FILE
     fi
 
     # 2. 如果开启了黑名单模式，额外屏蔽用户指定的其他黑名单网段
@@ -311,7 +335,7 @@ apply_route_blacklist() {
         [ -z "$BL_RAW" ] && [ -n "$WAN_SUBNET" ] && BL_RAW="$WAN_SUBNET"
 
         if [ -n "$BL_RAW" ]; then
-            echo "$BL_RAW" | tr ',;' '\n' | while read -r cidr || [ -n "$cidr" ]; do
+            echo "$BL_RAW" | tr -d '\r' | tr ',;' '\n' | while read -r cidr || [ -n "$cidr" ]; do
                 cidr=$(echo "$cidr" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
                 [ -z "$cidr" ] && continue
                 echo "$cidr" | grep -q '^#' && continue
@@ -319,8 +343,8 @@ apply_route_blacklist() {
 
                 ip rule del to "$cidr" blackhole pref 101 2>/dev/null
                 ip rule add to "$cidr" blackhole pref 101 2>/dev/null || ip rule add to "$cidr" unreachable pref 101 2>/dev/null
-                ip route del "$cidr" dev tun0 2>/dev/null
-                echo_date "🚫 [黑名单拦截] 已将黑名单子网 $cidr 设为不可达黑洞" >> $LOG_FILE
+                del_tun_route "$cidr"
+                [ "$QUIET" != "1" ] && echo_date "🚫 [黑名单拦截] 已将黑名单子网 $cidr 设为不可达黑洞" >> $LOG_FILE
             done
         fi
     fi
@@ -475,6 +499,14 @@ check_watchdog() {
     [ "$easytier_enable" != "1" ] && exit 0
     [ "${easytier_watchdog:-1}" = "0" ] && exit 0
 
+    # 限制运行日志大小 (超过 2MB 自动保留最后 500 行，防止撑爆 /tmp 内存)
+    if [ -f "$RUNTIME_LOG" ]; then
+        local LOG_SIZE=$(wc -c < "$RUNTIME_LOG" 2>/dev/null || echo 0)
+        if [ "$LOG_SIZE" -gt 2097152 ] 2>/dev/null; then
+            tail -n 500 "$RUNTIME_LOG" > "${RUNTIME_LOG}.tmp" 2>/dev/null && mv -f "${RUNTIME_LOG}.tmp" "$RUNTIME_LOG" 2>/dev/null
+        fi
+    fi
+
     local IS_RUNNING=0
     if [ -f "$PID_FILE" ] && kill -0 $(cat "$PID_FILE" 2>/dev/null) 2>/dev/null; then
         IS_RUNNING=1
@@ -487,8 +519,9 @@ check_watchdog() {
         echo_date "⚠️ [Watchdog 守护] 检测到 EasyTier 进程异常退出，正在自动拉起重启..." >> $RUNTIME_LOG
         start_easytier
     else
-        # 巡检黑名单策略与路由清理
-        apply_route_blacklist
+        # 巡检防火墙规则、黑名单策略与路由清理 (防止 WAN 重拨或防火墙重载后规则丢失)
+        setup_firewall 1
+        apply_route_blacklist 1
     fi
 }
 
